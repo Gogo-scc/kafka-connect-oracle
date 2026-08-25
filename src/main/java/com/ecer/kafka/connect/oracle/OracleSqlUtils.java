@@ -21,7 +21,20 @@ public class OracleSqlUtils {
         
     }
 
+    /**
+     * Always (re)register log files covering {@code currScn} and return whether any were added.
+     * Without CONTINUOUS_MINE, LogMiner freezes redo content at START_LOGMNR time; callers must
+     * re-ADD + re-START every mining cycle to see new redo in the CURRENT log (Debezium-style).
+     */
     public static Boolean getLogFilesV2(Connection conn,Long currScn) throws SQLException{        
+        return registerLogFiles(conn, currScn, true);
+    }
+
+    /**
+     * @param forceRefresh when true, always DBMS_LOGMNR.NEW/ADDFILE even if the file list
+     *                     matches v$logmnr_logs (required for real-time mining on 19c+)
+     */
+    public static Boolean registerLogFiles(Connection conn, Long currScn, boolean forceRefresh) throws SQLException {
         int i = 0;
         String option;
         List <String> logFilesBase = new ArrayList<String>();
@@ -44,8 +57,11 @@ public class OracleSqlUtils {
             log.info("logmnr_logs log files {}",rs.getString("NAME"));
             logFilesLogmnr.add(rs.getString("NAME"));
         }
+        rs.close();
+        ps.close();
 
-        if (!logFilesBase.equals(logFilesLogmnr)){
+        boolean needsReload = forceRefresh || !logFilesBase.equals(logFilesLogmnr);
+        if (needsReload){
             ListIterator<String> iterator = logFilesBase.listIterator();
             while (iterator.hasNext()){
                 String logFile = iterator.next();                
@@ -58,10 +74,10 @@ public class OracleSqlUtils {
                 }            
                 executeCallableStmt(conn, OracleConnectorSQL.LOGMINER_ADD_LOGFILE.replace(":logfilename",logFile).replace(":option", option));                
             }
+        } else {
+            log.info("Log file list unchanged; skipping ADD_LOGFILE");
         }
         log.info("#################################");
-        rs.close();
-        ps.close();        
         return i>0 ? true : false;        
     }
 
@@ -115,6 +131,41 @@ public class OracleSqlUtils {
         rs.close();
         ps.close();
         return currentScn;
-    }    
+    }
+
+    public static Long getEarliestAvailableScn(Connection conn) throws SQLException {
+        Long earliest = 0L;
+        PreparedStatement ps = conn.prepareCall(OracleConnectorSQL.EARLIEST_AVAILABLE_SCN_SQL);
+        ResultSet rs = ps.executeQuery();
+        while (rs.next()) {
+            earliest = rs.getLong("EARLIEST_SCN");
+        }
+        rs.close();
+        ps.close();
+        return earliest;
+    }
+
+    /**
+     * Ensure resume SCN is still present in available redo/archive logs.
+     * @return validated SCN (unchanged if available; earliest available if resume SCN is too old and allowFallback)
+     */
+    public static Long validateResumeScn(Connection conn, Long resumeScn, boolean allowFallback) throws SQLException {
+        if (resumeScn == null || resumeScn <= 0L) {
+            return getCurrentScn(conn);
+        }
+        Long earliest = getEarliestAvailableScn(conn);
+        if (earliest != null && earliest > 0L && resumeScn < earliest) {
+            if (allowFallback) {
+                log.warn("Resume SCN {} is older than earliest available log SCN {}. Falling back to earliest available SCN.",
+                        resumeScn, earliest);
+                return earliest;
+            }
+            throw new SQLException(String.format(
+                    "Resume SCN %s is no longer available in redo/archive logs (earliest=%s). "
+                    + "Restore archive logs or set reset.offset=true / start.scn to a valid SCN.",
+                    resumeScn, earliest));
+        }
+        return resumeScn;
+    }
     
 }

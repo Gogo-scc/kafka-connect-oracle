@@ -101,6 +101,104 @@ public class OracleSourceTask extends SourceTask {
     dbConn.close();
   }
 
+  /**
+   * Resolve mining start position automatically (Debezium / Qlik / OGG style).
+   * Priority:
+   * 1) reset.offset=true → current DB SCN (explicit re-baseline)
+   * 2) start.scn set → that SCN (manual recovery only)
+   * 3) Kafka Connect stored offset → resume
+   * 4) else → current DB SCN (first start; no manual SCN required)
+   */
+  private void resolveStartPosition(String startSCN) throws SQLException {
+    streamOffsetScn = 0L;
+    streamOffsetCommitScn = 0L;
+    streamOffsetRowId = "";
+    skipRecord = false;
+    String resolution = "current-scn";
+
+    Map<String, Object> offset = context.offsetStorageReader()
+        .offset(Collections.singletonMap(LOG_MINER_OFFSET_FIELD, dbName));
+
+    Long storedScn = null;
+    Long storedCommitScn = null;
+    String storedRowId = "";
+    if (offset != null) {
+      Object lastRecordedOffset = offset.get(POSITION_FIELD);
+      Object commitScnPositionObject = offset.get(COMMITSCN_POSITION_FIELD);
+      Object rowIdPositionObject = offset.get(ROWID_POSITION_FIELD);
+      if (lastRecordedOffset != null) {
+        storedScn = Long.parseLong(String.valueOf(lastRecordedOffset));
+      }
+      if (commitScnPositionObject != null) {
+        storedCommitScn = Long.parseLong(String.valueOf(commitScnPositionObject));
+      }
+      if (rowIdPositionObject != null) {
+        storedRowId = (String) rowIdPositionObject;
+      }
+      log.info("Stored Connect offset scn:{}, commitscn:{}, rowid:{}", storedScn, storedCommitScn, storedRowId);
+    } else {
+      log.info("No stored Connect offset for partition {}", dbName);
+    }
+
+    if (config.getResetOffset()) {
+      streamOffsetScn = OracleSqlUtils.getCurrentScn(dbConn);
+      streamOffsetCommitScn = 0L;
+      streamOffsetRowId = "";
+      skipRecord = false;
+      resolution = "reset.offset→current-scn";
+      log.info("reset.offset=true: starting from current DB SCN {}", streamOffsetScn);
+    } else if (startSCN != null && !startSCN.trim().equals("")) {
+      streamOffsetScn = Long.parseLong(startSCN.trim());
+      streamOffsetCommitScn = 0L;
+      streamOffsetRowId = "";
+      skipRecord = false;
+      resolution = "start.scn";
+      log.info("Using explicit start.scn override {}", streamOffsetScn);
+    } else if (storedScn != null && storedScn > 0L) {
+      streamOffsetScn = storedScn;
+      streamOffsetCommitScn = storedCommitScn != null ? storedCommitScn : 0L;
+      streamOffsetRowId = storedRowId != null ? storedRowId : "";
+      if (oraDeSupportCM) {
+        // 19c+ path mines by scn>?; commit SCN is the safe high-water published offset
+        if (streamOffsetCommitScn != null && streamOffsetCommitScn > 0L) {
+          streamOffsetScn = streamOffsetCommitScn;
+        }
+        skipRecord = false;
+      } else {
+        skipRecord = true;
+      }
+      resolution = "stored-offset";
+      log.info("Resuming from stored offset scn:{}, commitscn:{}, rowid:{}",
+          streamOffsetScn, streamOffsetCommitScn, streamOffsetRowId);
+    } else {
+      streamOffsetScn = OracleSqlUtils.getCurrentScn(dbConn);
+      streamOffsetCommitScn = 0L;
+      streamOffsetRowId = "";
+      skipRecord = false;
+      resolution = "first-start→current-scn";
+      log.info("First start (no offset): automatically using current DB SCN {}", streamOffsetScn);
+    }
+
+    streamOffsetScn = OracleSqlUtils.validateResumeScn(dbConn, streamOffsetScn, config.getScnFallbackToEarliest());
+
+    if (!oraDeSupportCM && skipRecord && streamOffsetScn != null && streamOffsetScn > 0L) {
+      streamOffsetCtrl = streamOffsetScn;
+      PreparedStatement lastScnFirstPosPs = dbConn.prepareCall(OracleConnectorSQL.LASTSCN_STARTPOS);
+      lastScnFirstPosPs.setLong(1, streamOffsetScn);
+      lastScnFirstPosPs.setLong(2, streamOffsetScn);
+      ResultSet lastScnFirstPosRSet = lastScnFirstPosPs.executeQuery();
+      while (lastScnFirstPosRSet.next()) {
+        streamOffsetScn = lastScnFirstPosRSet.getLong("FIRST_CHANGE#");
+      }
+      lastScnFirstPosRSet.close();
+      lastScnFirstPosPs.close();
+      log.info("CONTINUOUS_MINE path: aligned start to log FIRST_CHANGE# {}", streamOffsetScn);
+    }
+
+    log.info("SCN resolution={}, startScn={}, commitScn={}, rowId={}, skipUntilOffset={}",
+        resolution, streamOffsetScn, streamOffsetCommitScn, streamOffsetRowId, skipRecord);
+  }
+
   
   @Override
   public void start(Map<String, String> map) {
@@ -123,67 +221,15 @@ public class OracleSourceTask extends SourceTask {
         log.info("Db Version is {} and CONTINOUS_MINE is desupported",dbVersion);
         oraDeSupportCM=true;
         logMinerSelectSql = utils.getLogMinerSelectSqlDeSupportCM();
+        // Use STARTSCN+ENDSCN windowed mining (Debezium-style) when CONTINUOUS_MINE is gone
+        logMinerStartScr = OracleConnectorSQL.START_LOGMINER_CMD_WITH_END + logMinerOptionsDeSupportCM + ") \n; end;";
+      } else {
+        logMinerStartScr = logMinerStartScr + logMinerOptions + ") \n; end;";
       }
-      logMinerStartScr=logMinerStartScr+(oraDeSupportCM ? logMinerOptionsDeSupportCM : logMinerOptions)+") \n; end;";
-      //logMinerStartScr=logMinerStartScr+logMinerOptions+") \n; end;";
       logMinerStartStmt=dbConn.prepareCall(logMinerStartScr);
-      Map<String,Object> offset = context.offsetStorageReader().offset(Collections.singletonMap(LOG_MINER_OFFSET_FIELD, dbName));
-      streamOffsetScn=0L;
-      streamOffsetCommitScn=0L;
-      streamOffsetRowId="";
-      if (offset!=null){
-        Object lastRecordedOffset = offset.get(POSITION_FIELD);
-        Object commitScnPositionObject = offset.get(COMMITSCN_POSITION_FIELD);
-        Object rowIdPositionObject = offset.get(ROWID_POSITION_FIELD);        
-        streamOffsetScn = (lastRecordedOffset != null) ? Long.parseLong(String.valueOf(lastRecordedOffset)) : 0L;
-        streamOffsetCommitScn = (commitScnPositionObject != null) ? Long.parseLong(String.valueOf(commitScnPositionObject)) : 0L;
-        streamOffsetRowId = (rowIdPositionObject != null) ? (String) offset.get(ROWID_POSITION_FIELD) : "";
-        if (oraDeSupportCM) streamOffsetScn = streamOffsetCommitScn;
-        log.info("Offset values , scn:{},commitscn:{},rowid:{}",streamOffsetScn,streamOffsetCommitScn,streamOffsetRowId);        
-      }      
 
-      if (streamOffsetScn!=0L){
-        if (!oraDeSupportCM){
-          streamOffsetCtrl=streamOffsetScn;
-          PreparedStatement lastScnFirstPosPs=dbConn.prepareCall(OracleConnectorSQL.LASTSCN_STARTPOS);
-          lastScnFirstPosPs.setLong(1, streamOffsetScn);
-          lastScnFirstPosPs.setLong(2, streamOffsetScn);        
-          ResultSet lastScnFirstPosRSet=lastScnFirstPosPs.executeQuery();
-          while(lastScnFirstPosRSet.next()){
-            streamOffsetScn= lastScnFirstPosRSet.getLong("FIRST_CHANGE#");
-          }
-          lastScnFirstPosRSet.close();
-          lastScnFirstPosPs.close();
-          log.info("Captured last SCN has first position:{}",streamOffsetScn);
-        }
-      }
-      
-      if (!startSCN.equals("")){
-        log.info("Resetting offset with specified start SCN:{}",startSCN);
-        streamOffsetScn=Long.parseLong(startSCN);
-        //streamOffsetScn-=1;
-        skipRecord=false;
-      }
-      
-      if (config.getResetOffset()){
-        log.info("Resetting offset with new SCN");
-        streamOffsetScn=0L;
-        streamOffsetCommitScn=0L;
-        streamOffsetRowId="";        
-      }
+      resolveStartPosition(startSCN);
 
-      if (streamOffsetScn==0L){
-        skipRecord=false;
-        currentSCNStmt=dbConn.prepareCall(OracleConnectorSQL.CURRENT_DB_SCN_SQL);
-        currentScnResultSet=currentSCNStmt.executeQuery();
-        while(currentScnResultSet.next()){
-          streamOffsetScn=currentScnResultSet.getLong("CURRENT_SCN");
-        }
-        currentScnResultSet.close();
-        currentSCNStmt.close();        
-        log.info("Getting current scn from database {}",streamOffsetScn);
-      }
-      //streamOffsetScn+=1;
       log.info("Commit SCN : "+streamOffsetCommitScn);
       log.info(String.format("Log Miner will start at new position SCN : %s with fetch size : %s", streamOffsetScn,config.getDbFetchSize()));
       if (!oraDeSupportCM){
@@ -195,9 +241,20 @@ public class OracleSourceTask extends SourceTask {
       logMinerData=logMinerSelect.executeQuery();
       log.info("Logminer started successfully");
       }else{
-        //tLogMiner = new Thread(new LogMinerThread(sourceRecordMq,dbConn,streamOffsetScn, logMinerStartStmt,logMinerSelectSql,config.getDbFetchSize(),topic,dbName,utils));        
-        tLogMiner = new LogMinerThread(sourceRecordMq,dbConn,streamOffsetScn, logMinerStartStmt,logMinerSelectSql,config.getDbFetchSize(),topic,dbName,utils);
-        //tLogMiner.start();
+        tLogMiner = new LogMinerThread(
+            sourceRecordMq,
+            dbConn,
+            streamOffsetScn,
+            streamOffsetCommitScn,
+            streamOffsetRowId,
+            logMinerStartStmt,
+            logMinerSelectSql,
+            config.getDbFetchSize(),
+            topic,
+            dbName,
+            utils,
+            config.getLogMiningSleepMs(),
+            config.getLogMiningBatchSizeScn());
         executor.submit(tLogMiner);
         
         Runtime.getRuntime().addShutdownHook(new Thread(){
@@ -305,14 +362,28 @@ public class OracleSourceTask extends SourceTask {
   public void stop() {
     log.info("Stop called for logminer");
     this.closed=true;
-    try {            
-      log.info("Logminer session cancel");
-      logMinerSelect.cancel();
-      OracleSqlUtils.executeCallableStmt(dbConn, OracleConnectorSQL.STOP_LOGMINER_CMD);
-      if (dbConn!=null){
-        log.info("Closing database connection.Last SCN : {}",streamOffsetScn);        
-        logMinerSelect.close();
-        logMinerStartStmt.close();        
+    try {
+      if (oraDeSupportCM && tLogMiner != null) {
+        tLogMiner.shutDown();
+        executor.shutdownNow();
+      }
+      if (logMinerSelect != null) {
+        log.info("Logminer session cancel");
+        logMinerSelect.cancel();
+      }
+      if (dbConn != null) {
+        try {
+          OracleSqlUtils.executeCallableStmt(dbConn, OracleConnectorSQL.STOP_LOGMINER_CMD);
+        } catch (SQLException e) {
+          log.warn("END_LOGMNR during stop: {}", e.getMessage());
+        }
+        log.info("Closing database connection.Last SCN : {}",streamOffsetScn);
+        if (logMinerSelect != null) {
+          logMinerSelect.close();
+        }
+        if (logMinerStartStmt != null) {
+          logMinerStartStmt.close();
+        }
         dbConn.close();
       }
     } catch (SQLException e) {log.error(e.getMessage());}

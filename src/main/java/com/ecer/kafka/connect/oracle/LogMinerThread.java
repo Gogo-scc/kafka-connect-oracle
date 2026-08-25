@@ -40,7 +40,6 @@ import static com.ecer.kafka.connect.oracle.OracleConnectorSchema.TEMPORARY_TABL
 import static com.ecer.kafka.connect.oracle.OracleConnectorSchema.TIMESTAMP_FIELD;
 import static com.ecer.kafka.connect.oracle.OracleConnectorSchema.COMMIT_TIMESTAMP_FIELD;
 import static com.ecer.kafka.connect.oracle.OracleConnectorSchema.XID_FIELD;
-import static com.ecer.kafka.connect.oracle.OracleConnectorSchema.THREAD_FIELD;
 import static com.ecer.kafka.connect.oracle.OracleConnectorSchema.OPERATION_START;
 import static com.ecer.kafka.connect.oracle.OracleConnectorSchema.OPERATION_COMMIT;
 import static com.ecer.kafka.connect.oracle.OracleConnectorSchema.OPERATION_ROLLBACK;
@@ -56,6 +55,13 @@ import org.apache.kafka.connect.source.SourceRecord;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
 
+/**
+ * LogMiner loop for Oracle versions where CONTINUOUS_MINE is desupported (19c+).
+ * <p>
+ * Without CONTINUOUS_MINE, each START_LOGMNR call freezes redo content at that moment.
+ * Real-time CDC therefore requires Debezium-style windowed mining:
+ * re-ADD current log files, START_LOGMNR(startScn, endScn=currentScn), read, END, sleep, repeat.
+ */
 public class LogMinerThread implements Runnable {
     static final Logger log = LoggerFactory.getLogger(LogMinerThread.class);
     private BlockingQueue<SourceRecord> sourceRecordMq;    
@@ -75,7 +81,7 @@ public class LogMinerThread implements Runnable {
     private boolean closed=false;
     Transaction transaction = null;
     LinkedHashMap<String,Transaction> trnCollection = new LinkedHashMap<>();
-    boolean skipRecord=true;
+    boolean skipRecord=false;
     static int ix=0;
     String sqlX="";    
     int sequence = 0;
@@ -84,59 +90,97 @@ public class LogMinerThread implements Runnable {
     private String topicConfig=null;
     private String dbNameAlias=null;
     private DataSchemaStruct dataSchemaStruct;  
-    private OracleSourceConnectorUtils utils;    
+    private OracleSourceConnectorUtils utils;
+    private int miningSleepMs;
+    private long miningBatchSizeScn;
 
     public LogMinerThread(BlockingQueue<SourceRecord> mq,Connection dbConn,Long streamOffsetScn,CallableStatement logMinerStartStmt,String logMinerSelectSql,int dbFetchSize,String topicConfig,String dbNameAlias,OracleSourceConnectorUtils utils){
+      this(mq, dbConn, streamOffsetScn, 0L, "", logMinerStartStmt, logMinerSelectSql, dbFetchSize, topicConfig, dbNameAlias, utils, 1000, 0L);
+    }
+
+    public LogMinerThread(BlockingQueue<SourceRecord> mq, Connection dbConn, Long streamOffsetScn,
+        Long streamOffsetCommitScn, String streamOffsetRowId,
+        CallableStatement logMinerStartStmt, String logMinerSelectSql, int dbFetchSize,
+        String topicConfig, String dbNameAlias, OracleSourceConnectorUtils utils,
+        int miningSleepMs, long miningBatchSizeScn) {
       this.sourceRecordMq = mq;
       this.dbConn = dbConn;
       this.streamOffsetScn = streamOffsetScn;
+      this.streamOffsetCtrl = streamOffsetScn;
+      this.streamOffsetCommitScn = streamOffsetCommitScn != null ? streamOffsetCommitScn : 0L;
+      this.streamOffsetRowId = streamOffsetRowId != null ? streamOffsetRowId : "";
       this.logMinerStartStmt = logMinerStartStmt;
       this.logMinerSelectSql = logMinerSelectSql;
       this.dbFetchSize = dbFetchSize;
       this.topicConfig = topicConfig;
       this.dbNameAlias = dbNameAlias;
-      this.utils = utils;            
+      this.utils = utils;
+      this.miningSleepMs = miningSleepMs > 0 ? miningSleepMs : 1000;
+      this.miningBatchSizeScn = miningBatchSizeScn;
     }
 
     @Override
     public void run() {
       try {
         while(!this.closed){
-          log.info("Log miner process is waiting for 5 seconds before start on Thread");
-          Thread.sleep(5000);
-          skipRecord=false;
           int iError = 0;
+          Long startScn = streamOffsetScn;
+          Long currentScn = OracleSqlUtils.getCurrentScn(dbConn);
+          Long endScn = currentScn;
+
+          if (miningBatchSizeScn > 0L && startScn + miningBatchSizeScn < currentScn) {
+            endScn = startScn + miningBatchSizeScn;
+          }
+
+          // Caught up to head of redo: wait then mine again so new CURRENT redo is visible
+          if (startScn >= currentScn) {
+            log.debug("Caught up at SCN {}; sleeping {}ms before next mining window", startScn, miningSleepMs);
+            Thread.sleep(miningSleepMs);
+            continue;
+          }
 
           while(true){
-            Boolean newLogFilesExists = OracleSqlUtils.getLogFilesV2(dbConn, streamOffsetScn);
-            log.info("Log miner will start , startScn : {} ",streamOffsetScn);
+            log.info("Log miner will start window startScn:{} endScn:{} currentScn:{}", startScn, endScn, currentScn);
             try {
-              if (newLogFilesExists) {
-                logMinerStartStmt.setLong(1, streamOffsetScn);
-                logMinerStartStmt.execute();
-              }
+              // ALWAYS re-register logs + START_LOGMNR. Skipping START when file list is unchanged
+              // was the root cause of "no real-time data" after CONTINUOUS_MINE removal.
+              OracleSqlUtils.registerLogFiles(dbConn, startScn, true);
+              logMinerStartStmt.setLong(1, startScn);
+              logMinerStartStmt.setLong(2, endScn);
+              logMinerStartStmt.execute();
+
               logMinerSelect=dbConn.prepareCall(logMinerSelectSql);
               logMinerSelect.setFetchSize(dbFetchSize);
-              logMinerSelect.setLong(1, streamOffsetScn);
+              logMinerSelect.setLong(1, startScn);
               logMinerData=logMinerSelect.executeQuery();                     
             } catch (SQLException se) {
               iError++;
               log.error("Logminer start exception {} , {}",se.getMessage(),iError);
+              safeEndLogMiner();
               if (iError>10){
                 log.error("Logminer could not start successfully and it will exit");
                 return;
               }                
-              log.info("Waiting for log switch");
-              Thread.sleep(iError*1000);
+              log.info("Waiting for log switch / retry");
+              Thread.sleep(iError*1000L);
+              currentScn = OracleSqlUtils.getCurrentScn(dbConn);
+              endScn = currentScn;
+              if (miningBatchSizeScn > 0L && startScn + miningBatchSizeScn < currentScn) {
+                endScn = startScn + miningBatchSizeScn;
+              }
               continue;              
             }
             break;
           }
           log.info("Logminer started successfully on Thread");
+          boolean minedRows = false;
+          boolean windowComplete = true;
           while(!this.closed && logMinerData.next()){
             try {
+              minedRows = true;
               if ((sequence>0)&&(logMinerData.getInt("RBASQN")-sequence)>1){
                 log.error("Captured archive and log files have changed , regetting log files");
+                windowComplete = false;
                 break;
               }
               sequence = logMinerData.getInt("RBASQN");              
@@ -269,15 +313,28 @@ public class LogMinerThread implements Runnable {
                 continue;
             }
           }
-          logMinerData.close();
-          logMinerSelect.close();
-          log.info("Logminer stopped successfully on Thread , scn:{},commitScn:{},operation:{},xid:{},rowid:{}",streamOffsetScn,streamOffsetCommitScn,streamOffsetOperation,streamOffsetXid,streamOffsetRowId);
-          log.info(trnCollection.toString());
+
+          // Only advance to endScn when the window was fully consumed; early break must resume
+          // from the last processed SCN so rows are not skipped.
+          if (windowComplete && endScn != null && endScn > streamOffsetScn) {
+            streamOffsetScn = endScn;
+          }
+
+          closeQuietly(logMinerData);
+          closeQuietly(logMinerSelect);
+          safeEndLogMiner();
+          log.info("Logminer window complete, scn:{},commitScn:{},operation:{},xid:{},rowid:{},minedRows:{},windowComplete:{}",
+              streamOffsetScn,streamOffsetCommitScn,streamOffsetOperation,streamOffsetXid,streamOffsetRowId,minedRows,windowComplete);
+
+          if (!minedRows || !windowComplete) {
+            Thread.sleep(miningSleepMs);
+          }
         }        
       } catch (InterruptedException ie){
-        log.error("Thread interrupted exception");        
+        log.error("Thread interrupted exception");
+        Thread.currentThread().interrupt();
       } catch(RuntimeException re){
-        log.error("Thread runtime exception");
+        log.error("Thread runtime exception", re);
       } catch (Exception e) {
         log.error("Thread general exception {}",e);
         try {
@@ -292,6 +349,36 @@ public class LogMinerThread implements Runnable {
   public void shutDown(){
     log.info("Logminer Thread shutdown called");
     this.closed=true;    
+  }
+
+  private void safeEndLogMiner() {
+    try {
+      OracleSqlUtils.executeCallableStmt(dbConn, OracleConnectorSQL.STOP_LOGMINER_CMD);
+    } catch (Exception e) {
+      log.debug("END_LOGMNR: {}", e.getMessage());
+    }
+  }
+
+  private void closeQuietly(ResultSet rs) {
+    if (rs == null) {
+      return;
+    }
+    try {
+      rs.close();
+    } catch (Exception e) {
+      log.debug("close ResultSet: {}", e.getMessage());
+    }
+  }
+
+  private void closeQuietly(PreparedStatement ps) {
+    if (ps == null) {
+      return;
+    }
+    try {
+      ps.close();
+    } catch (Exception e) {
+      log.debug("close PreparedStatement: {}", e.getMessage());
+    }
   }
 
   private SourceRecord createRecords(DMLRow dmlRow) throws Exception{
