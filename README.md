@@ -112,6 +112,22 @@ In a multitenant configuration, the privileged Oracle user must be a "common use
 
 # Configuration
 
+## SCN / offset behavior (important)
+
+You do **not** need to manually look up or fill in an SCN for normal operation.
+
+Automatic resolution order (same idea as Debezium / Qlik Replicate / OGG checkpoints):
+
+1. `reset.offset=true` → start from **current DB SCN** (explicit re-baseline; skips history)
+2. `start.scn` set → use that SCN (**manual recovery only**)
+3. Kafka Connect stored offset present → **resume** from last committed `(scn, commitScn, rowId)`
+4. Otherwise (first start) → **current DB SCN** automatically
+
+`start.scn` is optional. Leave it empty unless you are recovering from a specific historical SCN.
+
+On Oracle 19c+ (`CONTINUOUS_MINE` desupported), the connector uses a Debezium-style mining loop:
+re-register redo/archive logs, `START_LOGMNR(startScn, endScn)`, read changes, end session, sleep when caught up, and repeat — so **real-time** changes in the current redo log are visible without waiting for a log switch.
+
 ## Configuration Properties
 
 |Name|Type|Description|
@@ -129,8 +145,11 @@ In a multitenant configuration, the privileged Oracle user must be a "common use
 |db.fetch.size|Integer|This config property sets Oracle row fetch size value.|
 |table.whitelist|String|A comma separated list of database schema or table names which will be captured.<br />For all schema capture **<SCHEMA_NAME>.*** <br /> For table capture **<SCHEMA_NAME>.<TABLE_NAME>** must be specified.|
 |parse.dml.data|Boolean|If it is true , captured sql DML statement will be parsed into fields and values.If it is false only sql DML statement is published.
-|reset.offset|Boolean|If it is true , offset value will be set to current SCN of database when connector started.If it is false connector will start from last offset value.
-|start.scn|Long|If it is set , offset value will be set this specified value and logminer will start at this SCN.If connector would like to be started from desired SCN , this property can be used.
+|reset.offset|Boolean|Default **false**. If true, ignore stored Connect offsets and start from current DB SCN. If false, resume from last stored offset when present; on first start use current DB SCN automatically.|
+|start.scn|Long|Optional. Leave empty for automatic SCN resolution. Set only when you must force a specific historical SCN for recovery.|
+|log.mining.sleep.ms|Integer|Sleep between mining iterations when caught up (Oracle 19c+ path). Default 1000.|
+|log.mining.batch.size.scn|Long|Max SCN span per mining window. `0` (default) mines from resume SCN to current SCN each iteration.|
+|scn.fallback.to.earliest|Boolean|If stored/resume SCN is older than available redo/archive logs, fall back to earliest available SCN instead of failing. Default false.|
 |multitenant|Boolean|If true, multitenant support is enabled.  If false, single instance configuration will be used.
 |table.blacklist|String|A comma separated list of database schema or table names which will not be captured.<br />For all schema capture **<SCHEMA_NAME>.*** <br /> For table capture **<SCHEMA_NAME>.<TABLE_NAME>** must be specified.|
 |dml.types|String|A comma separated list of DML operations (INSERT,UPDATE,DELETE). If not specified the default behavior of replicating all DML operations occurs,if specified only specified operations are captured.|
@@ -155,6 +174,8 @@ In a multitenant configuration, the privileged Oracle user must be a "common use
     table.blacklist=TEST2.TABLE3
     parse.dml.data=true
     reset.offset=false
+    start.scn=
+    log.mining.sleep.ms=1000
     multitenant=false
 
 ## Building and Running
